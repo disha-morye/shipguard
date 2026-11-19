@@ -32,7 +32,6 @@ func NewRouter(deps Dependencies) http.Handler {
 	})
 
 	r.Route("/api/v1", func(r chi.Router) {
-		// Milestones M2+ mount their handlers here.
 		r.Get("/schema", func(w http.ResponseWriter, r *http.Request) {
 			v, err := store.SchemaVersion(r.Context(), deps.DB)
 			if err != nil {
@@ -40,6 +39,19 @@ func NewRouter(deps Dependencies) http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]int{"schema_version": v})
+		})
+
+		r.Route("/freeze-windows", func(r chi.Router) {
+			r.Post("/", handleCreateFreezeWindow(deps))
+			r.Get("/", handleListFreezeWindows(deps))
+			r.Get("/{id}", handleGetFreezeWindow(deps))
+			r.Post("/{id}/end", handleEndFreezeWindow(deps))
+		})
+
+		r.Route("/overrides", func(r chi.Router) {
+			r.Post("/", handleCreateOverride(deps))
+			r.Get("/", handleListOverrides(deps))
+			r.Delete("/{id}", handleDeleteOverride(deps))
 		})
 	})
 
