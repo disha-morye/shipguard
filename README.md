@@ -7,7 +7,7 @@ Small service that enforces deploy freezes for teams: freeze windows, per-team o
 ## Progress
 
 - [x] M1: scaffold (Go modules, chi), config + SQLite schema (freeze windows, teams, audit)
-- [ ] M2: core API — create/list/end freeze windows, team overrides
+- [ ] M2: core API — create/list/end freeze windows, team overrides (store layer done: freeze window + override CRUD)
 - [ ] M3: CI hook endpoint (`GET /check?team=` → 200/403 + reason), audit every call
 - [ ] M4: recurrence rules (weekly freeze every Thu, holidays import CSV)
 - [ ] M5: admin auth (single-token + API key per team)
