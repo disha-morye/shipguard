@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/disha-morye/shipguard/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/disha-morye/shipguard/internal/store"
 )
 
 // Dependencies supplies the runtime needs for api handlers.
