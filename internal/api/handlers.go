@@ -2,8 +2,10 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -261,4 +263,146 @@ func parseID(s string) (int64, error) {
 		return 0, errors.New("invalid id")
 	}
 	return id, nil
+}
+
+// checkResponse is the JSON body returned by GET /check?team=<name>.
+type checkResponse struct {
+	Allowed bool   `json:"allowed"`
+	Team    string `json:"team"`
+	Reason  string `json:"reason"`
+	Window  *checkWindow `json:"window,omitempty"`
+}
+
+// checkWindow is a minimal freeze-window summary embedded in check responses.
+type checkWindow struct {
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	Reason   string `json:"reason"`
+}
+
+// handleCheck handles GET /check?team=<name>.
+//
+// CI hook: returns 200 when the team has no active freeze window, or an
+// override allows deployment during one; returns 403 with the freeze-window
+// reason when the team is frozen and has no allowing override. Every call is
+// audited.
+func handleCheck(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		team := r.URL.Query().Get("team")
+		now := time.Now()
+
+		var status int
+		var resp checkResponse
+
+		var frozen bool
+		var freezeReason string
+		var activeFWID int64
+
+		ts := now.UTC().Format("2006-01-02T15:04:05.000Z")
+
+		if team != "" {
+			// Check team-scoped freeze window for this team.
+			var fwID int64
+			var fwName string
+			var fwReason string
+			err := deps.DB.QueryRowContext(ctx,
+				`SELECT f.id, f.name, f.reason
+				 FROM freeze_windows f
+				 JOIN teams t ON t.id = f.team_id
+				 WHERE t.name = ? AND f.starts_at <= ? AND ? <= f.ends_at`,
+				team, ts, ts,
+			).Scan(&fwID, &fwName, &fwReason)
+			if err == nil {
+				frozen = true
+				activeFWID = fwID
+				freezeReason = fwReason
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+
+			// Also check any global freeze window (team_id IS NULL), which
+			// applies to every team.
+			if !frozen {
+				var gReason string
+				err := deps.DB.QueryRowContext(ctx,
+					`SELECT reason FROM freeze_windows WHERE team_id IS NULL AND starts_at <= ? AND ? <= ends_at`,
+					ts, ts,
+				).Scan(&gReason)
+				if err == nil {
+					frozen = true
+					activeFWID = 0
+					freezeReason = gReason
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+		} else {
+			var gReason string
+			err := deps.DB.QueryRowContext(ctx,
+				`SELECT reason FROM freeze_windows WHERE team_id IS NULL AND starts_at <= ? AND ? <= ends_at`,
+				ts, ts,
+			).Scan(&gReason)
+			if err == nil {
+				frozen = true
+				freezeReason = gReason
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+
+		allowed := true
+		if frozen {
+			// Check whether the team has an override allowing deployment during
+			// this freeze window.
+			var overrideAllowed int
+			err := deps.DB.QueryRowContext(ctx,
+				`SELECT o.allowed FROM overrides o
+				 JOIN freeze_windows f ON f.id = o.freeze_window_id
+				 JOIN teams t ON t.id = o.team_id
+				 WHERE t.name = ? AND f.id = ? LIMIT 1`,
+				team, activeFWID,
+			).Scan(&overrideAllowed)
+			if err != nil {
+				allowed = false
+			} else {
+				allowed = overrideAllowed == 1
+			}
+		}
+
+		if allowed {
+			status = http.StatusOK
+			resp = checkResponse{Allowed: true, Team: team, Reason: "", Window: nil}
+		} else if frozen {
+			status = http.StatusForbidden
+			resp = checkResponse{Allowed: false, Team: team, Reason: freezeReason, Window: &checkWindow{ID: activeFWID, Name: fmt.Sprintf("freeze-%d", activeFWID), Reason: freezeReason}}
+		} else {
+			status = http.StatusOK
+			resp = checkResponse{Allowed: true, Team: team, Reason: ""}
+		}
+
+		// Audit the call.
+		_, err := deps.DB.ExecContext(ctx,
+			`INSERT INTO audit (ts, action, team, allowed, reason, actor, detail)
+			 VALUES (?, 'check', ?, ?, ?, ?, ?)`,
+			ts, team, boolInt(resp.Allowed), resp.Reason, r.RemoteAddr, "",
+		)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
+		writeJSON(w, status, resp)
+	}
+}
+
+// boolInt converts a bool to the integer used by SQLite columns.
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

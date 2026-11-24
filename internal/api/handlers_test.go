@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/disha-morye/shipguard/internal/store"
 )
@@ -217,5 +218,163 @@ func TestListFreezeWindowsEmptyStringQuery(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "[") {
 		t.Errorf("body %q does not look like a JSON array", body)
+	}
+}
+
+func TestCheckNoActiveFreeze(t *testing.T) {
+	r := newTestRouterWithDB(t)
+	req := httptest.NewRequest(http.MethodGet, "/check?team=team-alpha", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	var resp checkResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !resp.Allowed {
+		t.Errorf("allowed = false, want true")
+	}
+	if resp.Team != "team-alpha" {
+		t.Errorf("team = %q, want %q", resp.Team, "team-alpha")
+	}
+}
+
+func TestCheckActiveFreezeReturns403(t *testing.T) {
+	r := newTestRouterWithDB(t)
+	// Create a freeze window active now.
+	now := time.Now()
+	startsAt := now.Add(-time.Hour).Format(time.RFC3339)
+	endsAt := now.Add(time.Hour).Format(time.RFC3339)
+	body := map[string]any{
+		"name":      "prod-freeze",
+		"starts_at": startsAt,
+		"ends_at":   endsAt,
+		"reason":    "production freeze",
+	}
+	buf, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/freeze-windows", bytes.NewReader(buf))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create freeze window: %d; body: %s", rec.Code, rec.Body.String())
+	}
+
+	// Check endpoint should return 403 for team in that freeze window.
+	req = httptest.NewRequest(http.MethodGet, "/check?team=team-alpha", nil)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403; body: %s", rec.Code, rec.Body.String())
+	}
+	var resp checkResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Allowed {
+		t.Errorf("allowed = true, want false")
+	}
+	if resp.Reason != "production freeze" {
+		t.Errorf("reason = %q, want %q", resp.Reason, "production freeze")
+	}
+}
+
+func TestCheckGlobalFreeze(t *testing.T) {
+	r := newTestRouterWithDB(t)
+	now := time.Now()
+	startsAt := now.Add(-time.Hour).Format(time.RFC3339)
+	endsAt := now.Add(time.Hour).Format(time.RFC3339)
+	body := map[string]any{
+		"name":      "global-freeze",
+		"starts_at": startsAt,
+		"ends_at":   endsAt,
+		"reason":    "company-wide freeze",
+	}
+	buf, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/freeze-windows", bytes.NewReader(buf))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create global freeze: %d; body: %s", rec.Code, rec.Body.String())
+	}
+
+	// Check endpoint without team param should hit global freeze.
+	req = httptest.NewRequest(http.MethodGet, "/check", nil)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403; body: %s", rec.Code, rec.Body.String())
+	}
+	var resp checkResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Allowed {
+		t.Errorf("allowed = true, want false")
+	}
+	if resp.Reason != "company-wide freeze" {
+		t.Errorf("reason = %q, want %q", resp.Reason, "company-wide freeze")
+	}
+}
+
+func TestCheckOverrideAllowsDeploy(t *testing.T) {
+	r := newTestRouterWithDB(t)
+	now := time.Now()
+	startsAt := now.Add(-time.Hour).Format(time.RFC3339)
+	endsAt := now.Add(time.Hour).Format(time.RFC3339)
+	body := map[string]any{
+		"name":      "team-freeze",
+		"team":      "team-beta",
+		"starts_at": startsAt,
+		"ends_at":   endsAt,
+		"reason":    "team freeze",
+	}
+	buf, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/freeze-windows", bytes.NewReader(buf))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create team freeze: %d; body: %s", rec.Code, rec.Body.String())
+	}
+	var fw store.FreezeWindow
+	_ = json.Unmarshal(rec.Body.Bytes(), &fw)
+
+	// Create override allowing team-beta to deploy.
+	obody := map[string]any{
+		"freeze_window_id": fw.ID,
+		"team":             "team-beta",
+		"allowed":          true,
+		"reason":           "hotfix approved",
+	}
+	obuf, _ := json.Marshal(obody)
+	oreq := httptest.NewRequest(http.MethodPost, "/api/v1/overrides", bytes.NewReader(obuf))
+	oreq.Header.Set("Content-Type", "application/json")
+	orec := httptest.NewRecorder()
+	r.ServeHTTP(orec, oreq)
+	if orec.Code != http.StatusCreated {
+		t.Fatalf("create override: %d; body: %s", orec.Code, orec.Body.String())
+	}
+
+	// Check should now allow deployment.
+	req = httptest.NewRequest(http.MethodGet, "/check?team=team-beta", nil)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	var resp checkResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !resp.Allowed {
+		t.Errorf("allowed = false, want true (override should allow)")
 	}
 }

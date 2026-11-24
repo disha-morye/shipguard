@@ -31,6 +31,9 @@ func NewRouter(deps Dependencies) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	// CI hook: gate deployments for a team.
+	r.Get("/check", handleCheck(deps))
+
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Get("/schema", func(w http.ResponseWriter, r *http.Request) {
 			v, err := store.SchemaVersion(r.Context(), deps.DB)
