@@ -16,7 +16,9 @@ var ErrNotFound = errors.New("not found")
 var ErrAlreadyEnded = errors.New("freeze window already ended")
 
 // FreezeWindow is one deploy-freeze period. An empty Team means the freeze
-// applies to every team (global freeze).
+// applies to every team (global freeze). Source distinguishes manual entries
+// ("manual") from materialized recurring instances ("recurring:<id>:<ts>") and
+// holiday imports ("holiday:<YYYY-MM-DD>").
 type FreezeWindow struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
@@ -25,6 +27,7 @@ type FreezeWindow struct {
 	EndsAt    time.Time `json:"ends_at"`
 	Reason    string    `json:"reason"`
 	CreatedAt time.Time `json:"created_at"`
+	Source    string    `json:"source,omitempty"`
 }
 
 // ActiveAt reports whether the window covers t.
@@ -36,13 +39,14 @@ func (w FreezeWindow) ActiveAt(t time.Time) bool {
 func freezeScan(ctx context.Context, q func(dest ...any) error) (FreezeWindow, error) {
 	var w FreezeWindow
 	var team sql.NullString
-	var startsAt, endsAt, createdAt string
-	if err := q(&w.ID, &w.Name, &team, &startsAt, &endsAt, &w.Reason, &createdAt); err != nil {
+	var startsAt, endsAt, createdAt, src string
+	if err := q(&w.ID, &w.Name, &team, &startsAt, &endsAt, &w.Reason, &createdAt, &src); err != nil {
 		return FreezeWindow{}, fmt.Errorf("scan freeze window: %w", err)
 	}
 	if team.Valid {
 		w.Team = team.String
 	}
+	w.Source = src
 	var err error
 	if w.StartsAt, err = parseTime(startsAt); err != nil {
 		return FreezeWindow{}, fmt.Errorf("parse starts_at: %w", err)
@@ -58,7 +62,7 @@ func freezeScan(ctx context.Context, q func(dest ...any) error) (FreezeWindow, e
 
 // GetFreezeWindow returns the freeze window with the given id.
 func GetFreezeWindow(ctx context.Context, db *sql.DB, id int64) (FreezeWindow, error) {
-	q := `SELECT fw.id, fw.name, t.name, fw.starts_at, fw.ends_at, fw.reason, fw.created_at
+	q := `SELECT fw.id, fw.name, t.name, fw.starts_at, fw.ends_at, fw.reason, fw.created_at, fw.source
 FROM freeze_windows fw LEFT JOIN teams t ON t.id = fw.team_id WHERE fw.id = ?`
 	w, err := freezeScan(ctx, func(dest ...any) error {
 		return db.QueryRowContext(ctx, q, id).Scan(dest...)
@@ -101,10 +105,14 @@ func CreateFreezeWindow(ctx context.Context, db *sql.DB, w FreezeWindow) (Freeze
 		teamID.Valid = true
 	}
 
+	source := w.Source
+	if source == "" {
+		source = "manual"
+	}
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO freeze_windows (name, team_id, starts_at, ends_at, reason)
-VALUES (?, ?, ?, ?, ?)`,
-		w.Name, teamID, formatTime(w.StartsAt), formatTime(w.EndsAt), w.Reason)
+		`INSERT INTO freeze_windows (name, team_id, starts_at, ends_at, reason, source)
+VALUES (?, ?, ?, ?, ?, ?)`,
+		w.Name, teamID, formatTime(w.StartsAt), formatTime(w.EndsAt), w.Reason, source)
 	if err != nil {
 		return FreezeWindow{}, fmt.Errorf("insert freeze window: %w", err)
 	}
@@ -149,7 +157,7 @@ func ListFreezeWindows(ctx context.Context, db *sql.DB, team string, now time.Ti
 		// team empty: include all teams and global windows
 		conds = append(conds, "1=1")
 	}
-	query := `SELECT fw.id, fw.name, t.name, fw.starts_at, fw.ends_at, fw.reason, fw.created_at
+	query := `SELECT fw.id, fw.name, t.name, fw.starts_at, fw.ends_at, fw.reason, fw.created_at, fw.source
 FROM freeze_windows fw LEFT JOIN teams t ON t.id = fw.team_id`
 	if len(conds) > 0 {
 		query += " WHERE " + joinConds(conds)

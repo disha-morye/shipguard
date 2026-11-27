@@ -66,6 +66,32 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit (ts);
 CREATE INDEX IF NOT EXISTS idx_audit_team ON audit (team);
 `,
 	},
+	{
+		version: 2,
+		name:    "add_recurring_and_holidays",
+		sql: `ALTER TABLE freeze_windows ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+
+CREATE TABLE IF NOT EXISTS recurring_freezes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    team_id     INTEGER REFERENCES teams(id) ON DELETE CASCADE,
+    weekday     INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+    start_time  TEXT NOT NULL,
+    end_time    TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    until       TEXT,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS holidays (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    date       TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (date)
+);`,
+	},
 }
 
 // Migrate applies all migrations that have not yet been recorded.

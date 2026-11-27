@@ -2,10 +2,12 @@
 package api
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -75,30 +77,44 @@ func toOverrideResponse(o store.Override) overrideResponse {
 	}
 }
 
+// toRecurringResponse wraps a recurring freeze for JSON responses.
+func toRecurringResponse(rf *store.RecurringFreeze) map[string]interface{} {
+	return map[string]interface{}{
+		"id":        rf.ID,
+		"name":      rf.Name,
+		"team":      rf.Team,
+		"weekday":   rf.Weekday,
+		"start_time": rf.StartTime,
+		"end_time":   rf.EndTime,
+		"reason":    rf.Reason,
+		"until":     rf.Until,
+		"created_at": rf.CreatedAt,
+	}
+}
+
 // handleCreateFreezeWindow handles POST /api/v1/freeze-windows.
 func handleCreateFreezeWindow(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
 		var req createFreezeWindowRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
-			return
-		}
-		startsAt, err := time.Parse(time.RFC3339, req.StartsAt)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid starts_at (RFC3339 required)"})
-			return
-		}
-		endsAt, err := time.Parse(time.RFC3339, req.EndsAt)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ends_at (RFC3339 required)"})
 			return
 		}
 		if req.Name == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name must not be empty"})
 			return
 		}
-		created, err := store.CreateFreezeWindow(ctx, deps.DB, store.FreezeWindow{
+		startsAt, err := time.Parse(time.RFC3339, req.StartsAt)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid starts_at"})
+			return
+		}
+		endsAt, err := time.Parse(time.RFC3339, req.EndsAt)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ends_at"})
+			return
+		}
+		created, err := store.CreateFreezeWindow(r.Context(), deps.DB, store.FreezeWindow{
 			Name:     req.Name,
 			Team:     req.Team,
 			StartsAt: startsAt,
@@ -405,4 +421,105 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// createRecurringFreeze handles POST /api/v1/recurring-freezes
+func handleCreateRecurringFreeze(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req store.RecurringFreeze
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+			return
+		}
+		created, err := store.CreateRecurringFreeze(r.Context(), deps.DB, req)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, toRecurringResponse(created))
+	}
+}
+
+// listRecurringFreezes handles GET /api/v1/recurring-freezes
+func handleListRecurringFreezes(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		recs, err := store.ListRecurringFreezes(r.Context(), deps.DB)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, recs)
+	}
+}
+
+// deleteRecurringFreeze handles DELETE /api/v1/recurring-freezes/{id}
+func handleDeleteRecurringFreeze(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		idStr := chi.URLParam(r, "id")
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+			return
+		}
+		if err := store.DeleteRecurringFreeze(r.Context(), deps.DB, id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "recurring freeze not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusNoContent, nil)
+	}
+}
+
+// expandRecurringFreezes handles POST /api/v1/recurring-freezes/expand?from=&until=
+func handleExpandRecurringFreezes(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		fromStr := q.Get("from")
+		untilStr := q.Get("until")
+		if fromStr == "" || untilStr == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from and until query params required"})
+			return
+		}
+		from, err := time.Parse(time.RFC3339, fromStr)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid from param"})
+			return
+		}
+		until, err := time.Parse(time.RFC3339, untilStr)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid until param"})
+			return
+		}
+		created, err := store.ExpandRecurringFreezes(r.Context(), deps.DB, from, until)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"created": created})
+	}
+}
+
+// importHolidaysCSV handles POST /api/v1/holidays/import (CSV body)
+func handleImportHolidaysCSV(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		// Read CSV body
+		csvBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read body"})
+			return
+		}
+		created, err := store.ImportHolidaysCSV(r.Context(), deps.DB, bytes.NewReader(csvBody))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"imported": created})
+	}
 }

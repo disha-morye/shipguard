@@ -56,6 +56,15 @@ func NewRouter(deps Dependencies) http.Handler {
 			r.Get("/", handleListOverrides(deps))
 			r.Delete("/{id}", handleDeleteOverride(deps))
 		})
+
+		r.Route("/api/v1/recurring-freezes", func(r chi.Router) {
+			r.Post("/", handleCreateRecurringFreeze(deps))
+			r.Get("/", handleListRecurringFreezes(deps))
+			r.Delete("/{id}", handleDeleteRecurringFreeze(deps))
+			r.Post("/expand", handleExpandRecurringFreezes(deps))
+		})
+
+		r.Post("/api/v1/holidays/import", handleImportHolidaysCSV(deps))
 	})
 
 	return r

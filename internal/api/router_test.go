@@ -42,7 +42,7 @@ func TestSchemaVersionEndpoint(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
 	}
-	want := `{"schema_version":1}`
+	want := `{"schema_version":2}`
 	if rec.Body.String() != want+"\n" {
 		t.Errorf("body = %q, want %q", rec.Body.String(), want)
 	}
