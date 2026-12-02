@@ -11,14 +11,6 @@ import (
 	"time"
 )
 
-// Source prefixes identify materialized entries in freeze_windows.
-const (
-	SourceManual    = "manual"
-	SourceRecurring = "recurring:<id>:<ts>"
-	SourceHoliday   = "holiday:<date>"
-)
-
-// RecurringFreeze is a deploy-freeze rule that repeats every weekday.
 type RecurringFreeze struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
@@ -43,24 +35,31 @@ func CreateRecurringFreeze(ctx context.Context, db *sql.DB, rf RecurringFreeze) 
 	if rf.Team != "" {
 		id, err := ensureTeam(ctx, tx, rf.Team)
 		if err != nil {
+			tx.Rollback()
 			return nil, fmt.Errorf("ensure team: %w", err)
 		}
 		teamID.Int64 = id
 		teamID.Valid = true
 	}
 
+	// Validate start_time
 	if _, err := parseClock(rf.StartTime); err != nil {
+		tx.Rollback()
 		return nil, fmt.Errorf("parse start_time: %w", err)
 	}
+	// Validate end_time
 	if _, err := parseClock(rf.EndTime); err != nil {
+		tx.Rollback()
 		return nil, fmt.Errorf("parse end_time: %w", err)
 	}
 	st, _ := parseClock(rf.StartTime)
 	et, _ := parseClock(rf.EndTime)
 	if !et.After(st) {
+		tx.Rollback()
 		return nil, fmt.Errorf("end_time must be after start_time")
 	}
 	if rf.Weekday < 0 || rf.Weekday > 6 {
+		tx.Rollback()
 		return nil, fmt.Errorf("weekday must be 0..6")
 	}
 
@@ -68,6 +67,7 @@ func CreateRecurringFreeze(ctx context.Context, db *sql.DB, rf RecurringFreeze) 
 		`INSERT INTO recurring_freezes (name, team_id, weekday, start_time, end_time, reason, until, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		rf.Name, teamID, rf.Weekday, rf.StartTime, rf.EndTime, rf.Reason, rf.Until, rf.CreatedAt)
 	if err != nil {
+		tx.Rollback()
 		return nil, fmt.Errorf("insert recurring: %w", err)
 	}
 	id, _ := rows.LastInsertId()
@@ -76,9 +76,11 @@ func CreateRecurringFreeze(ctx context.Context, db *sql.DB, rf RecurringFreeze) 
 	if created.CreatedAt.IsZero() {
 		created.CreatedAt = time.Now().UTC()
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
 	return &created, nil
 }
-
 // ListRecurringFreezes returns all recurring freeze rules, optionally joined with team names.
 func ListRecurringFreezes(ctx context.Context, db *sql.DB) ([]RecurringFreeze, error) {
 	rows, err := db.QueryContext(ctx, `SELECT r.id, r.name, t.name AS team_name, r.weekday, r.start_time, r.end_time, r.reason, r.until, r.created_at FROM recurring_freezes r LEFT JOIN teams t ON t.id = r.team_id ORDER BY r.id`)
@@ -156,7 +158,7 @@ func ExpandRecurringFreezes(ctx context.Context, db *sql.DB, from, until time.Ti
 					}
 				}
 				startsAt := time.Date(d.Year(), d.Month(), d.Day(), st.Hour(), st.Minute(), 0, 0, time.UTC)
-							endsAt := time.Date(d.Year(), d.Month(), d.Day(), et.Hour(), et.Minute(), 0, 0, time.UTC)
+				endsAt := time.Date(d.Year(), d.Month(), d.Day(), et.Hour(), et.Minute(), 0, 0, time.UTC)
 				src := fmt.Sprintf("recurring:%d:%s", rf.ID, startsAt.Format(time.RFC3339))
 				exists, err := sourceExists(ctx, db, src)
 				if err != nil {
